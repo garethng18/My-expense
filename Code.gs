@@ -46,6 +46,114 @@ function readBudgetTable_(budgetSheet) {
   return rows;
 }
 
+function roundMoney_(n) {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
+
+function monthKeyFromParts_(parts) {
+  var monthNum = parts.month + 1;
+  return parts.year + '-' + (monthNum < 10 ? '0' + monthNum : String(monthNum));
+}
+
+function expenseMonthKey_(rawDate, tz) {
+  if (rawDate instanceof Date && !isNaN(rawDate.getTime())) {
+    return Utilities.formatDate(rawDate, tz, 'yyyy-MM');
+  }
+  if (typeof rawDate === 'number' && isFinite(rawDate)) {
+    var parsed = new Date(Date.UTC(1899, 11, 30) + Math.round(rawDate) * 86400000);
+    return Utilities.formatDate(parsed, 'Etc/GMT', 'yyyy-MM');
+  }
+  if (typeof rawDate === 'string' && rawDate.trim() !== '') {
+    var text = rawDate.trim();
+    var match = text.match(/^(\d{4})-(\d{1,2})/);
+    if (match) {
+      var monthNum = Number(match[2]);
+      return match[1] + '-' + (monthNum < 10 ? '0' + monthNum : String(monthNum));
+    }
+    var testD = new Date(text);
+    if (!isNaN(testD.getTime())) return Utilities.formatDate(testD, tz, 'yyyy-MM');
+  }
+  return '';
+}
+
+// Target stays as typed on Budget. Actual is every expense except the Extra
+// category; Extra is that category. Both are rewritten for every month.
+function syncBudgetFromExpenses_(ss) {
+  var totals = {};
+  var tz = ss.getSpreadsheetTimeZone() || 'GMT+8';
+  var expenseSheet = ss.getSheetByName('Expenses');
+  var budgetSheet = ss.getSheetByName('Budget');
+  if (!expenseSheet || !budgetSheet) return totals;
+
+  var lastExpense = expenseSheet.getLastRow();
+  if (lastExpense > 1) {
+    var data = expenseSheet.getRange(2, 1, lastExpense - 1, 3).getValues();
+    for (var i = 0; i < data.length; i++) {
+      var key = expenseMonthKey_(data[i][0], tz);
+      if (!key) continue;
+      var amount = Number(parseFloat(data[i][2]) || 0);
+      if (!totals[key]) totals[key] = { actual: 0, extra: 0 };
+      if (String(data[i][1] || '').trim().toLowerCase() === 'extra') totals[key].extra += amount;
+      else totals[key].actual += amount;
+    }
+  }
+
+  var lastBudget = budgetSheet.getLastRow();
+  var block = lastBudget >= 2 ? budgetSheet.getRange(2, 1, lastBudget - 1, 4).getValues() : [];
+  var monthRows = [];
+  var seen = {};
+  for (var r = 0; r < block.length; r++) {
+    var parts = budgetMonthParts_(block[r][0]);
+    if (!parts) continue;
+    var rowKey = monthKeyFromParts_(parts);
+    seen[rowKey] = true;
+    monthRows.push({ row: r + 2, key: rowKey, parts: parts });
+    var bucket = totals[rowKey] || { actual: 0, extra: 0 };
+    var actual = roundMoney_(bucket.actual);
+    var extra = roundMoney_(bucket.extra);
+    if (roundMoney_(block[r][2]) !== actual || roundMoney_(block[r][3]) !== extra) {
+      budgetSheet.getRange(r + 2, 3, 1, 2).setValues([[actual, extra]]);
+    }
+  }
+
+  var missing = [];
+  for (var totalKey in totals) {
+    if (!seen[totalKey]) missing.push(totalKey);
+  }
+  missing.sort();
+  for (var m = 0; m < missing.length; m++) {
+    var bits = missing[m].split('-');
+    var year = Number(bits[0]);
+    var monthIndex = Number(bits[1]) - 1;
+    var insertAt = 2;
+    for (var j = 0; j < monthRows.length; j++) {
+      var earlier = monthRows[j].parts;
+      if (earlier.year < year || (earlier.year === year && earlier.month < monthIndex)) {
+        insertAt = monthRows[j].row + 1;
+      }
+    }
+    budgetSheet.insertRows(insertAt, 1);
+    var added = totals[missing[m]];
+    budgetSheet.getRange(insertAt, 1, 1, 4).setValues([[
+      new Date(year, monthIndex, 1),
+      '',
+      roundMoney_(added.actual),
+      roundMoney_(added.extra)
+    ]]);
+    budgetSheet.getRange(insertAt, 1).setNumberFormat('yyyy-mm');
+    for (var k = 0; k < monthRows.length; k++) {
+      if (monthRows[k].row >= insertAt) monthRows[k].row += 1;
+    }
+    monthRows.push({
+      row: insertAt,
+      key: missing[m],
+      parts: { year: year, month: monthIndex }
+    });
+    seen[missing[m]] = true;
+  }
+  return totals;
+}
+
 function addExpense(formData) {
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -67,6 +175,7 @@ function addExpense(formData) {
       sheet.getRange(2, 1, lastRow - 1, 6).sort({ column: 6, ascending: false });
     }
 
+    syncBudgetFromExpenses_(ss);
     return { status: 'success' };
   } catch (error) {
     return { status: 'error', message: error.toString() };
@@ -98,7 +207,7 @@ function updateExpense(formData) {
         sheet.getRange(rowIndex, 3).setValue(parseFloat(formData.amount) || 0);
         sheet.getRange(rowIndex, 4).setValue(String(formData.items || ''));
         sheet.getRange(rowIndex, 5).setValue(formData.isSignificant ? true : false);
-        
+        syncBudgetFromExpenses_(ss);
         return { status: 'success' };
       }
     }
@@ -112,6 +221,7 @@ function updateExpense(formData) {
 function getInitialDashboardData(reqYear, reqMonth) {
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const expenseTotals = syncBudgetFromExpenses_(ss);
     const tz = ss.getSpreadsheetTimeZone() || 'GMT+8';
     const now = new Date();
 
@@ -130,10 +240,12 @@ function getInitialDashboardData(reqYear, reqMonth) {
         break;
       }
     }
-    // Target, actual, and extra come from that month's row on the Budget tab.
+    // Target is typed on the Budget tab. Actual and Extra are summed from Expenses.
     let targetBudget = budgetMatch ? budgetMatch.target : 0;
-    let actualExpense = budgetMatch ? budgetMatch.actual : 0;
-    let extraExpense = budgetMatch ? budgetMatch.extra : 0;
+    var viewedKey = monthKeyFromParts_({ year: targetYear, month: targetMonth });
+    var summed = expenseTotals[viewedKey] || { actual: 0, extra: 0 };
+    let actualExpense = roundMoney_(summed.actual);
+    let extraExpense = roundMoney_(summed.extra);
 
     // 2. Setup Past 10 Days Mini-Card Totals (Includes Today: i = 0 to 9).
     // The first 5 stay on the top row; the older 5 render on the row below.
@@ -557,6 +669,7 @@ function applyTemplate(formData) {
       sheet.getRange(2, 1, lastRow - 1, 6).sort({ column: 6, ascending: false });
     }
 
+    syncBudgetFromExpenses_(ss);
     return { status: 'success', added: rows.length, templates: templates };
   } catch (error) {
     return { status: 'error', message: error.toString() };

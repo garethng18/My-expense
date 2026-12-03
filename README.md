@@ -19,7 +19,7 @@ https://script.google.com/macros/s/AKfycbxMmF_E3Q1eZ2IROSiPAmQUsqPdlDaT6lm13CXro
 1. Create a Google Sheet with sheets named **Expenses** and **Budget**.
 2. Open **Extensions → Apps Script** and paste `Code.gs` and `Index.html`.
 3. Deploy as a **Web app** (execute as you; access as appropriate for your use).
-4. On the **Budget** sheet, one row per month: Month (`yyyy-MM`), Target Budget, Actual Expense, Extra Expense. The monthly tiles read that row.
+4. On the **Budget** sheet, one row per month: Month (`yyyy-MM`) and Target Budget. Actual Expense and Extra Expense are filled from the Expenses tab: Extra is the Extra category, and Actual Expense is everything else. The web app recalculates every month when an expense is saved and when the page loads.
 
 ### Expenses columns
 
